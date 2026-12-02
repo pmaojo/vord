@@ -92,11 +92,7 @@ fn is_component_function(node: &AstNode) -> bool {
 
     // Check if text preceding function contains PascalCase variable name: `const Comp = ...`
     let text = node.text();
-    if (text.contains("function") || text.contains("=>")) && node.descendants().any(is_jsx_kind) {
-        return true;
-    }
-
-    false
+    (text.contains("function") || text.contains("=>")) && node.descendants().any(is_jsx_kind)
 }
 
 fn get_default_value_node(assignment: &AstNode) -> Option<&AstNode> {
