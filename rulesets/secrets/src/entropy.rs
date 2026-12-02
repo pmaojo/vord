@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use vord_ast::{AstNode, LanguageIdentifier, NodeKind, SourceFile};
 use vord_rules_engine::{Finding, IssueType, Rule, RuleId, RuleMetadata, Severity};
 
+use crate::literal_context::{collect_regex_pattern_literals, interpolated_fragments};
+
 /// Shannon entropy of `s`, in bits per character, computed from the
 /// character-frequency distribution within `s` itself (not a fixed
 /// alphabet). Empty input has zero entropy.
@@ -550,6 +552,7 @@ impl Rule for HighEntropyStringRule {
         let mut json_pair_keys = HashMap::new();
         collect_json_pair_keys(ast, &mut json_pair_keys);
 
+        let regex_literals = collect_regex_pattern_literals(ast);
         let mut candidates = Vec::new();
 
         for literal in ast
@@ -559,57 +562,18 @@ impl Rule for HighEntropyStringRule {
             if vord_rules_engine::in_ranges(&test_ranges, literal.span().start_line) {
                 continue;
             }
-            let value = unescape_common(strip_quotes(literal.text()));
-            let value = value.as_str();
-
-            if value.len() < self.min_length || !value.is_ascii() || value.contains(char::is_whitespace) {
+            if regex_literals.contains(&(literal.span().start_line, literal.span().start_col)) {
                 continue;
             }
-            if looks_like_hex_digest(value)
-                || looks_like_uuid(value)
-                || looks_like_url_path_or_integrity_hash(value)
-                || looks_like_format_template(value)
-                || looks_like_delimited_identifier(value)
-                || looks_like_css_variable(value)
-                || looks_like_known_charset_alphabet(value)
-                || looks_like_tailwind_arbitrary_value(value)
-                || looks_like_sql_or_query_fragment(value)
-                || looks_like_http_or_mime_value(value)
-                || looks_like_regex_pattern(value)
-            {
-                continue;
-            }
-            if !has_secret_like_charset(value) {
-                continue;
-            }
-
-            let span = literal.span();
-            let key = json_pair_keys.get(&(span.start_line, span.start_col));
-            if let Some(key) = key
-                && self.ignore_keys.iter().any(|k| k == key)
-            {
-                continue;
-            }
-            let is_sensitive = key.is_some_and(|k| key_looks_sensitive(k));
-
-            if !is_sensitive
-                && value.len() > MAX_LENGTH_WITHOUT_KNOWN_PREFIX
-                && !has_known_secret_prefix(value)
-            {
-                continue;
-            }
-
-            let entropy = shannon_entropy(value);
-            if entropy >= self.threshold {
-                candidates.push(Candidate {
-                    message: format!(
-                        "string literal has high entropy ({entropy:.2} bits/char over {} chars) and looks like a random secret/token",
-                        value.chars().count()
-                    ),
-                    span,
-                    value_len: value.len(),
-                    is_sensitive: is_sensitive || has_known_secret_prefix(value),
-                });
+            let fragments = match interpolated_fragments(literal) {
+                Some(fragments) => fragments.iter().map(|f| unescape_common(f)).collect(),
+                None => vec![unescape_common(strip_quotes(literal.text()))],
+            };
+            for value in &fragments {
+                if let Some(candidate) = self.score(value, literal, &json_pair_keys) {
+                    candidates.push(candidate);
+                    break;
+                }
             }
         }
 
@@ -619,6 +583,70 @@ impl Rule for HighEntropyStringRule {
             .collect()
     }
 }
+
+impl HighEntropyStringRule {
+    /// Scores one literal text run, returning a candidate when it looks
+    /// like a random secret.
+    fn score(
+        &self,
+        value: &str,
+        literal: &AstNode,
+        json_pair_keys: &HashMap<(u32, u32), String>,
+    ) -> Option<Candidate> {
+        if value.len() < self.min_length || !value.is_ascii() || value.contains(char::is_whitespace) {
+            return None;
+        }
+        if looks_like_hex_digest(value)
+            || looks_like_uuid(value)
+            || looks_like_url_path_or_integrity_hash(value)
+            || looks_like_format_template(value)
+            || looks_like_delimited_identifier(value)
+            || looks_like_css_variable(value)
+            || looks_like_known_charset_alphabet(value)
+            || looks_like_tailwind_arbitrary_value(value)
+            || looks_like_sql_or_query_fragment(value)
+            || looks_like_http_or_mime_value(value)
+            || looks_like_regex_pattern(value)
+        {
+            return None;
+        }
+        if !has_secret_like_charset(value) {
+            return None;
+        }
+
+        let span = literal.span();
+        let key = json_pair_keys.get(&(span.start_line, span.start_col));
+        if let Some(key) = key
+            && self.ignore_keys.iter().any(|k| k == key)
+        {
+            return None;
+        }
+        let is_sensitive = key.is_some_and(|k| key_looks_sensitive(k));
+
+        if !is_sensitive
+            && value.len() > MAX_LENGTH_WITHOUT_KNOWN_PREFIX
+            && !has_known_secret_prefix(value)
+        {
+            return None;
+        }
+
+        let entropy = shannon_entropy(value);
+        if entropy >= self.threshold {
+            return Some(Candidate {
+                message: format!(
+                    "string literal has high entropy ({entropy:.2} bits/char over {} chars) and looks like a random secret/token",
+                    value.chars().count()
+                ),
+                span,
+                value_len: value.len(),
+                is_sensitive: is_sensitive || has_known_secret_prefix(value),
+            });
+        }
+        None
+    }
+}
+
+
 
 #[cfg(test)]
 mod tests {
@@ -633,6 +661,52 @@ mod tests {
             .parse(&file)
             .unwrap();
         HighEntropyStringRule::new().check(&file, &ast)
+    }
+
+    fn check_py(code: &str) -> Vec<Finding> {
+        let file = SourceFile::new("t.py", code, LanguageIdentifier::python()).unwrap();
+        let ast = vord_parser_python::PythonParser::new().parse(&file).unwrap();
+        HighEntropyStringRule::new().check(&file, &ast)
+    }
+
+    fn check_gradle(code: &str) -> Vec<Finding> {
+        let file = SourceFile::new("build.gradle.kts", code, LanguageIdentifier::kotlin()).unwrap();
+        let ast = vord_parser_kotlin::KotlinParser::new().parse(&file).unwrap();
+        HighEntropyStringRule::new().check(&file, &ast)
+    }
+
+    #[test]
+    fn ignores_code_inside_python_f_string_interpolations() {
+        let code = "a = f\"{record['name']}:{record['function']}:{record['line']}\"\nb = f\"{stem[:80]}.{_EXTENSIONS[media_type]}\"\n";
+        assert!(check_py(code).is_empty());
+    }
+
+    #[test]
+    fn ignores_code_inside_ts_template_substitutions() {
+        let code = "const id = `${Date.now()}-${randomUint32.toString(16)}`;\nconst t = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;\n";
+        assert!(check_ts(code).is_empty());
+    }
+
+    #[test]
+    fn still_flags_a_secret_in_the_literal_part_of_a_template() {
+        let token = ["aG3n7Zq9L", "m2XpW5vB", "t8FhKc1RdSy"].concat();
+        let code = format!("const h = `Bearer ${{user}}:{token}`;\n");
+        assert_eq!(check_ts(&code).len(), 1);
+        let code = format!("h = f\"{{user}}:{token}\"\n");
+        assert_eq!(check_py(&code).len(), 1);
+    }
+
+    #[test]
+    fn ignores_regex_pattern_arguments() {
+        let code = "PATTERN = re.compile(r\"[A-Z][A-Z0-9_]{1,30}\")\nISSUE = re.compile(r\"(?:[A-Z][A-Z0-9_]{0,30}-)?[0-9]{1,20}\")\nlevel: str = Field(pattern=r\"^(DEBUG|INFO|WARNING|ERROR|CRITICAL)$\")\n";
+        assert!(check_py(code).is_empty());
+        assert!(check_ts("const r = new RegExp(\"(?:[A-Z][A-Z0-9_]{0,30}-)?[0-9]{1,20}\");\n").is_empty());
+    }
+
+    #[test]
+    fn ignores_gradle_coordinates_with_version_templates() {
+        let code = "dependencies {\n    implementation(\"io.ktor:ktor-client-content-negotiation:$ktorVersion\")\n    implementation(\"io.ktor:ktor-client-okhttp:${libs.versions.ktor.get()}\")\n    implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1\")\n}\n";
+        assert!(check_gradle(code).is_empty());
     }
 
     fn check_json_with(rule: &HighEntropyStringRule, code: &str) -> Vec<Finding> {

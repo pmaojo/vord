@@ -91,7 +91,7 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                     configure_vord_toml(&theme, &root)?;
                 }
                 Action::InstallCi => {
-                    install_ci(&root, false)?;
+                    let _ = install_ci(&root, false)?;
                 }
                 Action::Rescan => continue 'rescan,
                 Action::Exit => return Ok(ExitCode::SUCCESS),

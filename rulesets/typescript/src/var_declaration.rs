@@ -60,15 +60,29 @@ impl Rule for VarDeclarationRule {
     }
 
     fn check(&self, _file: &SourceFile, ast: &AstNode) -> Vec<Finding> {
-        ast.descendants()
-            .filter(|n| is_other(n, "variable_declaration"))
-            .map(|n| {
-                Finding::new(
-                    "`var` is function-scoped and hoisted; use `let` or `const` instead",
-                    n.span(),
-                )
-            })
-            .collect()
+        let mut findings = Vec::new();
+        collect_runtime_vars(ast, &mut findings);
+        findings
+    }
+}
+
+/// Collects `var` declarations outside ambient context. Inside `declare
+/// global { ... }` / `declare var` / `declare module` a `var` is a type
+/// declaration, not a runtime binding, and it is the only form that
+/// extends `globalThis` (`let`/`const` there do not), so it is not a
+/// pitfall to replace.
+fn collect_runtime_vars(node: &AstNode, findings: &mut Vec<Finding>) {
+    if is_other(node, "ambient_declaration") {
+        return;
+    }
+    if is_other(node, "variable_declaration") {
+        findings.push(Finding::new(
+            "`var` is function-scoped and hoisted; use `let` or `const` instead",
+            node.span(),
+        ));
+    }
+    for child in node.children() {
+        collect_runtime_vars(child, findings);
     }
 }
 
@@ -96,5 +110,17 @@ mod tests {
     #[test]
     fn allows_let_and_const() {
         assert!(check("let y = 2;\nconst z = 3;\n").is_empty());
+    }
+
+    #[test]
+    fn allows_var_in_declare_global_and_declare_var() {
+        let code = "declare global {\n  var __BACKOFFICE_LANGUAGE__: string | undefined\n}\ndeclare var VERSION: string;\nexport {};\n";
+        assert!(check(code).is_empty());
+    }
+
+    #[test]
+    fn still_flags_var_next_to_an_ambient_declaration() {
+        let code = "declare global {\n  var G: string\n}\nvar x = 1;\nexport {};\n";
+        assert_eq!(check(code).len(), 1);
     }
 }

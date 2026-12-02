@@ -404,9 +404,9 @@ impl VordConfig {
 
     pub fn parse_sonar_properties(content: &str) -> Self {
         let mut config = VordConfig::default();
-        for line in content.lines() {
+        for line in properties_logical_lines(content) {
             let line = line.trim();
-            if line.starts_with('#') || line.is_empty() {
+            if line.starts_with('#') || line.starts_with('!') || line.is_empty() {
                 continue;
             }
             if let Some((key, val)) = line.split_once('=') {
@@ -415,6 +415,33 @@ impl VordConfig {
         }
         config
     }
+}
+
+/// Joins Java `.properties` continuation lines: a line ending in an odd
+/// number of `\` continues on the next one, whose leading whitespace is
+/// dropped — the standard way to spread a long `sonar.exclusions` list over
+/// several lines. Comment lines never continue.
+fn properties_logical_lines(content: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in content.lines() {
+        let piece = match current {
+            Some(_) => raw.trim_start(),
+            None => raw,
+        };
+        let trimmed_start = piece.trim_start();
+        let is_comment = current.is_none() && (trimmed_start.starts_with('#') || trimmed_start.starts_with('!'));
+        let trailing_backslashes = piece.chars().rev().take_while(|c| *c == '\\').count();
+        let continues = !is_comment && trailing_backslashes % 2 == 1;
+        let piece = if continues { &piece[..piece.len() - 1] } else { piece };
+        let buf = current.get_or_insert_with(String::new);
+        buf.push_str(piece);
+        if !continues {
+            lines.extend(current.take());
+        }
+    }
+    lines.extend(current);
+    lines
 }
 
 /// Splits a comma-joined `sonar.*` property value (`"src,lib"`) into its
@@ -476,6 +503,17 @@ sonar.exclusions=**/vendor/**
         assert_eq!(config.project.key.as_deref(), Some("legacy-sonar-key"));
         assert_eq!(config.project.name.as_deref(), Some("Legacy App"));
         assert_eq!(config.analysis.sources.unwrap(), vec!["src", "lib"]);
+    }
+
+    #[test]
+    fn joins_backslash_continued_sonar_properties() {
+        let props = "sonar.projectKey=demo\nsonar.exclusions=**/node_modules/**, \\\n    **/dist/**, \\\n    **/*.gen.ts\n# a comment ending in \\\nsonar.sources=src\n";
+        let config = VordConfig::parse_sonar_properties(props);
+        assert_eq!(
+            config.analysis.exclusions.unwrap(),
+            vec!["**/node_modules/**", "**/dist/**", "**/*.gen.ts"]
+        );
+        assert_eq!(config.analysis.sources.unwrap(), vec!["src"]);
     }
 
     #[test]
