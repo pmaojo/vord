@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 use vord_ast::{AstNode, LanguageIdentifier, NodeKind, SourceFile, Span};
 use vord_rules_engine::{Finding, IssueType, Rule, RuleId, RuleMetadata, Severity};
 
+use crate::literal_context::code_without_string_text;
+
 /// Exception/error construction and re-raising markers across common
 /// languages: `throw`, `raise`, `Exception(`, `Error(`, `panic!`, `.unwrap()`.
 static EXCEPTION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
@@ -24,16 +26,60 @@ static EXCEPTION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// Identifier fragments that suggest a credential/secret value.
-///
-/// Anchored with `\b` on both ends — see the identical rationale on
-/// `secret_in_log_message::CREDENTIAL_KEYWORD` — so `token_provider.expect(...)`
-/// or `secretsConfig.unwrap()` (the credential word only as part of a
-/// larger, unrelated identifier) don't match.
-static CREDENTIAL_KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|apikey|credential|private[_-]?key)\b")
-        .expect("valid regex")
-});
+/// Identifiers in code (never the static text of a string literal).
+static IDENTIFIER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("valid regex"));
+
+/// Whether `ident` names a credential value: its head noun — the last
+/// snake_case/camelCase word — is a credential word (`token`, `apiToken`,
+/// `DB_PASSWORD`, `api_key`, `privateKey`). An identifier that only
+/// *starts* with one (`token_provider`, `secretsConfig`) names something
+/// else, so `token_provider.expect(...)` is not a leak.
+fn is_credential_identifier(ident: &str) -> bool {
+    const HEAD_WORDS: &[&str] = &["password", "passwd", "pwd", "token", "secret", "credential", "apikey"];
+    let mut words: Vec<String> = Vec::new();
+    for part in ident.split('_').filter(|p| !p.is_empty()) {
+        let mut word = String::new();
+        let mut prev_lower = false;
+        for c in part.chars() {
+            if c.is_ascii_uppercase() && prev_lower {
+                words.push(std::mem::take(&mut word));
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            word.push(c.to_ascii_lowercase());
+        }
+        words.push(word);
+    }
+    match words.as_slice() {
+        [.., prev, last] if matches!((prev.as_str(), last.as_str()), ("api" | "private", "key")) => true,
+        [.., last] => HEAD_WORDS.contains(&last.as_str()),
+        [] => false,
+    }
+}
+
+/// Comment lines, and rule/regex *definition* lines —
+/// `RuleId::new("...secret...")`, `Regex::new(r"...token...").expect("valid
+/// regex")` — which routinely combine `.expect(`/`.unwrap()` with a
+/// credential keyword that's part of a rule id or detection pattern, not a
+/// value ending up in a real panic/error message. Same self-referential
+/// blind spot `owasp:weak-crypto` guards against for its own pattern-list
+/// source.
+fn is_skippable_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('*')
+        || line.contains("RuleId::new")
+        || line.contains("Regex::new")
+}
+
+/// Whether the code of `scope` (string text excluded) references a
+/// credential-named identifier.
+fn references_credential(scope: &str, language: &LanguageIdentifier) -> bool {
+    IDENTIFIER
+        .find_iter(&code_without_string_text(scope, language))
+        .any(|m| is_credential_identifier(m.as_str()))
+}
 
 pub struct SecretInExceptionMessageRule {
     id: RuleId,
@@ -94,22 +140,20 @@ impl Rule for SecretInExceptionMessageRule {
             if vord_rules_engine::in_ranges(&test_ranges, line_no) {
                 continue;
             }
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-                continue;
-            }
-            // A rule/regex *definition* line — `RuleId::new("...secret...")`,
-            // `Regex::new(r"...token...").expect("valid regex")` — routinely
-            // combines `.expect(`/`.unwrap()` with a credential keyword
-            // that's part of a rule id or detection pattern, not a value
-            // ending up in a real panic/error message. Same self-referential
-            // blind spot `owasp:weak-crypto` guards against for its own
-            // pattern-list source.
-            if line.contains("RuleId::new") || line.contains("Regex::new") {
+            if is_skippable_line(line) {
                 continue;
             }
 
-            if EXCEPTION_MARKER.is_match(line) && CREDENTIAL_KEYWORD.is_match(line) {
+            // `throw`/`raise`/`Error(` carry the message after the marker:
+            // `if (!token) throw new Error("...")` checks the credential, it
+            // doesn't put it in the message. `.unwrap()`/`.expect(` panic
+            // about the receiver chain before them, so they keep the line.
+            let Some(marker) = EXCEPTION_MARKER.find(line) else {
+                continue;
+            };
+            let is_unwrap = marker.as_str().starts_with('.');
+            let scope = if is_unwrap { line } else { &line[marker.start()..] };
+            if references_credential(scope, file.language()) {
                 findings.push(Finding::new(
                     "exception/error appears to embed a credential-named value in its message; secrets in error messages leak through stack traces and crash reporters",
                     Span::new(line_no, 1, line_no, line.len().max(1) as u32),
@@ -154,6 +198,24 @@ mod tests {
     fn flags_rust_panic_with_secret() {
         let code = "panic!(\"failed to parse secret: {}\", secret);\n";
         assert_eq!(check("main.rs", LanguageIdentifier::rust(), code).len(), 1);
+    }
+
+    #[test]
+    fn ignores_credential_words_in_static_message_text() {
+        let ts = "if (!token) throw new Error('Missing authentication token');\n";
+        assert!(check("useSendMessage.ts", LanguageIdentifier::typescript(), ts).is_empty());
+        let py = "        return error(f\"Atlassian no pudo verificar el permiso {scope} del token.\")\n        return error(\"Atlassian no autoriza al token a usar el sitio de Jira configurado.\")\n";
+        assert!(check("atlassian_mcp.py", LanguageIdentifier::python(), py).is_empty());
+    }
+
+    #[test]
+    fn flags_credential_identifiers_concatenated_or_interpolated() {
+        let ts = "throw new Error('bad credentials: ' + accessToken);\n";
+        assert_eq!(check("a.ts", LanguageIdentifier::typescript(), ts).len(), 1);
+        let py = "raise ValueError(\"bad key %s\" % api_key)\n";
+        assert_eq!(check("a.py", LanguageIdentifier::python(), py).len(), 1);
+        let rs = "panic!(\"bad {db_password}\");\n";
+        assert_eq!(check("a.rs", LanguageIdentifier::rust(), rs).len(), 1);
     }
 
     #[test]

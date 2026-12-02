@@ -56,6 +56,34 @@ const PYTHON_BASES: &[&str] = &[
     "EmbeddedDocument",
     "Base",
 ];
+/// Base names common enough outside an ORM that they only count alongside
+/// an ORM import ([`imports_python_orm`]).
+const PYTHON_GENERIC_BASES: &[&str] = &["Base", "Document", "EmbeddedDocument"];
+/// Top-level modules of the Python ORMs/ODMs whose bases are listed above.
+const PYTHON_ORM_MODULES: &[&str] = &[
+    "sqlalchemy", "sqlmodel", "django", "mongoengine", "beanie", "tortoise", "peewee", "pony",
+];
+
+/// Whether the file imports an ORM module (`import sqlalchemy`, `from
+/// sqlalchemy.orm import ...`, or a local `from .db import Base`/`from
+/// app.models import Base` that re-exports a declarative base).
+fn imports_python_orm(ast: &AstNode) -> bool {
+    ast.descendants()
+        .filter(|n| is_other(n, "import_statement") || is_other(n, "import_from_statement"))
+        .any(|import| {
+            let text = import.text();
+            let module = text
+                .trim_start_matches("from")
+                .trim_start_matches("import")
+                .trim_start()
+                .trim_start_matches('.');
+            let root = module.split(['.', ' ', ',']).next().unwrap_or("");
+            PYTHON_ORM_MODULES.contains(&root)
+                || (is_other(import, "import_from_statement")
+                    && text.split_whitespace().any(|w| w.trim_matches(',') == "Base"))
+        })
+}
+
 const PYTHON_MAPPERS: &[&str] = &[
     "Column(",
     "mapped_column(",
@@ -116,10 +144,16 @@ fn markers(file: &SourceFile, ast: &AstNode) -> Vec<(String, vord_ast::Span)> {
             else {
                 continue;
             };
-            if let Some(base) = PYTHON_BASES
-                .iter()
-                .find(|base| bases.text().contains(*base))
-            {
+            // Each base compared whole: `BaseModel` (Pydantic) or
+            // `MyDocument` merely *contain* a mapped-base name. Generic
+            // names (`Base`, `Document`) are only an ORM base when the file
+            // imports an ORM.
+            if let Some(base) = bases.children().iter().find_map(|base| {
+                PYTHON_BASES.iter().find(|name| {
+                    base.text().trim() == **name
+                        && (!PYTHON_GENERIC_BASES.contains(*name) || imports_python_orm(ast))
+                })
+            }) {
                 found.push((base.to_string(), class.span()));
             }
         }
@@ -342,6 +376,26 @@ mod tests {
     #[test]
     fn silent_on_a_plain_python_entity() {
         let code = "class Order:\n    def __init__(self, total):\n        self.total = total\n";
+        assert!(check("src/domain/order.py", code, LanguageIdentifier::python()).is_empty());
+    }
+
+    #[test]
+    fn silent_on_a_pydantic_base_model_entity() {
+        let code = "from abc import ABC\nfrom pydantic import BaseModel\n\n\nclass Entity(BaseModel, ABC):\n    id: str\n";
+        assert!(check("src/app/domain/entities.py", code, LanguageIdentifier::python()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_sqlalchemy_declarative_base_in_the_domain() {
+        let code = "from app.db import Base\n\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n";
+        let findings = check("src/domain/order.py", code, LanguageIdentifier::python());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("`Base`"), "{}", findings[0].message);
+    }
+
+    #[test]
+    fn silent_on_a_generic_base_without_an_orm_import() {
+        let code = "class Base:\n    pass\n\n\nclass Order(Base):\n    pass\n";
         assert!(check("src/domain/order.py", code, LanguageIdentifier::python()).is_empty());
     }
 

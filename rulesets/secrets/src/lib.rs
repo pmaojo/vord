@@ -22,6 +22,7 @@
 mod custom_pattern;
 mod dotenv_committed;
 mod entropy;
+mod literal_context;
 mod provider_patterns;
 mod secret_in_config_example;
 mod secret_in_documentation_snippet;
